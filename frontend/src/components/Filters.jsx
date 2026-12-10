@@ -885,38 +885,32 @@ const Filters = ({ dataset, metricType, setMetricType, selectedFilters, setSelec
           <div className="filters-actions">
             <button
               type="button"
-              className="filters-btn"
+              className="filters-btn filters-btn-clear"
               id="btn-limpiar-filtros"
               onClick={onClear}
               style={{
                 display: 'flex', alignItems: 'center', gap: '0.4rem',
                 padding: '0.45rem 1rem', fontSize: '0.875rem', fontWeight: 600,
-                borderRadius: '8px', border: '1px solid var(--border-color, #e2e8f0)',
-                cursor: 'pointer', transition: 'background 0.2s ease, color 0.2s ease, border-color 0.2s ease',
-                background: 'white', color: 'var(--text-secondary, #64748b)'
+                borderRadius: '8px', cursor: 'pointer'
               }}
-              onMouseEnter={e => { e.currentTarget.style.background = '#fef2f2'; e.currentTarget.style.color = '#dc2626'; e.currentTarget.style.borderColor = '#fca5a5'; }}
-              onMouseLeave={e => { e.currentTarget.style.background = 'white'; e.currentTarget.style.color = 'var(--text-secondary, #64748b)'; e.currentTarget.style.borderColor = 'var(--border-color, #e2e8f0)'; }}
             >
               Limpiar filtros
             </button>
 
             <button
               type="button"
-              className="filters-btn"
+              className="filters-btn filters-btn-apply"
+              data-pending={pendingCount > 0 ? 'true' : 'false'}
               id="btn-aplicar-filtros"
               onClick={handleApplyClick}
               style={{
                 display: 'flex', alignItems: 'center', gap: '0.5rem',
                 padding: '0.45rem 1.1rem', fontSize: '0.875rem', fontWeight: 600,
                 borderRadius: '8px', border: 'none', cursor: 'pointer',
-                transition: 'background 0.2s ease, box-shadow 0.2s ease, transform 0.1s ease',
                 background: pendingCount > 0 ? 'var(--color-accent)' : 'var(--bg-main, #f1f5f9)',
                 color: pendingCount > 0 ? '#fff' : 'var(--text-secondary, #64748b)',
                 boxShadow: pendingCount > 0 ? '0 4px 12px rgba(69,89,147,0.30)' : 'none'
               }}
-              onMouseEnter={e => { if (pendingCount > 0) e.currentTarget.style.transform = 'translateY(-1px)'; }}
-              onMouseLeave={e => { e.currentTarget.style.transform = 'none'; }}
             >
               Aplicar filtros
               {pendingCount > 0 && (

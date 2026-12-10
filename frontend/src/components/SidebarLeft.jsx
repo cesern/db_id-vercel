@@ -486,7 +486,7 @@ const SidebarLeft = ({ selectedFilters: requestedFilters, metricType: requestedM
                           border: 'none',
                           borderRadius: '8px',
                           cursor: 'pointer',
-                          transition: 'background 0.22s ease, color 0.22s ease',
+                          transition: 'background-color 160ms var(--ease-out), color 160ms var(--ease-out)',
                           background: active ? 'var(--color-accent)' : 'transparent',
                           color: active ? '#fff' : 'var(--text-secondary, #64748b)',
                           letterSpacing: '0.01em',
@@ -724,7 +724,7 @@ const SidebarLeft = ({ selectedFilters: requestedFilters, metricType: requestedM
                       border: 'none',
                       borderRadius: '8px',
                       cursor: 'pointer',
-                      transition: 'background 0.22s ease, color 0.22s ease, box-shadow 0.22s ease',
+                      transition: 'background-color 160ms var(--ease-out), color 160ms var(--ease-out)',
                       background: active
                         ? 'var(--color-accent)'
                         : 'transparent',

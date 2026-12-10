@@ -131,9 +131,11 @@ const SearchableSelect = ({
         <div
           role="dialog"
           aria-label={`Opciones de ${ariaLabel || actual.label}`}
+          className="ss-popover"
           onKeyDown={onKeyDown}
           style={{
             position: 'absolute', left: 0, minWidth: isPill ? '260px' : '100%',
+            transformOrigin: arriba ? 'bottom left' : 'top left',
             ...(arriba ? { bottom: '100%', marginBottom: '4px' } : { top: '100%', marginTop: '4px' }), zIndex: 'var(--z-popover)', backgroundColor: 'white', border: '1px solid var(--border-color)',
             borderRadius: '8px', boxShadow: 'var(--shadow-lg)', display: 'flex', flexDirection: 'column',
             maxHeight: '320px', fontFamily: 'inherit', lineHeight: 1.4, fontSize: '0.8125rem', fontWeight: 400, color: 'var(--text-primary)',

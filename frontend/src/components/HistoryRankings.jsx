@@ -244,7 +244,7 @@ const HistoryRankings = () => {
   // Pantalla completa: aquí el overlay es la propia tarjeta, así que se cierra sin fundido (0ms):
   // un fundido dejaría ver la tarjeta vacía detrás. SidebarLeft sí se desvanece (pinta la vista normal debajo).
   const [fsOpen, setFsOpen] = useState(false);
-  const { mounted: isFullScreen, closing: fsClosing } = useExitAnimation(fsOpen, 0);
+  const { mounted: isFullScreen, closing: fsClosing } = useExitAnimation(fsOpen, 140);
   const fsTriggerRef = useRef(null); // botón que abre la vista: recibe el foco al cerrar
 
   // Factor de escala fullscreen (1 en vista normal)
@@ -1081,7 +1081,7 @@ const HistoryRankings = () => {
                     isAnimationActive={!PREFERS_REDUCED_MOTION && animado !== rankingData}
                     onAnimationEnd={() => setAnimado(rankingData)}
                     animationBegin={0}
-                    animationDuration={600}
+                    animationDuration={280}
                     animationEasing="ease-out"
                     style={{ zIndex: 10 }}
                     legendType="none"

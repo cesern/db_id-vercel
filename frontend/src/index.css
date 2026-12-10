@@ -466,7 +466,13 @@ select:focus:not(:focus-visible) {
 .dataset-tabs button:not(:disabled):active,
 .state-panel-retry:not(:disabled):active,
 .fs-close:not(:disabled):active,
-.table-more-btn:not(:disabled):active { transform: scale(0.97); }
+.table-more-btn:not(:disabled):active,
+.filters-btn:not(:disabled):active,
+.filters-detail-btn:not(:disabled):active,
+.filters-group-toggle:not(:disabled):active,
+.adm-logout:not(:disabled):active,
+.adm-link:not([aria-disabled="true"]):active,
+.menu-select-item:not(:disabled):active { transform: scale(0.97); }
 
 /* Botón de icono (pantalla completa, exportar, info): objetivo de 32px y hover solo con puntero fino */
 .icon-btn {
@@ -702,7 +708,9 @@ select:focus:not(:focus-visible) {
   transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out), transform 100ms var(--ease-out);
 }
 .month-seg:first-child { border-left: 0; }
-.month-seg:hover { background-color: var(--color-accent-light); }
+@media (hover: hover) and (pointer: fine) {
+  .month-seg:hover { background-color: var(--color-accent-light); }
+}
 /* Rayado: mes posterior al último publicado. Texto en --text-primary para mantener ≥4.5:1 sobre las rayas
    (con --text-secondary quedaba ~4.2:1 en hover) */
 .month-seg.is-unpublished {
@@ -1142,11 +1150,17 @@ select:focus:not(:focus-visible) {
   .dataset-tabs button:not(:disabled):active,
   .state-panel-retry:not(:disabled):active,
   .fs-close:not(:disabled):active,
-  .table-more-btn:active { transform: none; }
+  .table-more-btn:active,
+  .filters-btn:not(:disabled):active,
+  .filters-detail-btn:not(:disabled):active,
+  .filters-group-toggle:not(:disabled):active,
+  .adm-logout:not(:disabled):active,
+  .adm-link:not([aria-disabled="true"]):active,
+  .menu-select-item:not(:disabled):active { transform: none; }
   /* Sin fundido, pero se conserva la pausa de puntero (no es movimiento) */
   .fullscreen-immersive-overlay { animation: fsPointerGuard 150ms !important; }
   .loading-veil { animation: none !important; opacity: 1; }
-  .modal-backdrop, .modal-panel { animation: none !important; }
+  .modal-backdrop, .modal-panel, .menu-select-pop, .ss-popover { animation: none !important; }
 }
 
 /* Pantalla completa en celular (vertical u horizontal): menos margen, encabezado compacto */
@@ -1322,14 +1336,18 @@ select:focus:not(:focus-visible) {
 .adm-header-rule { display: block; width: 40px; height: 2px; margin-top: 0.35rem; background: var(--color-gold); }
 .adm-header-actions { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; font-size: 0.875rem; }
 .adm-header-link { color: #d7deec; text-decoration: none; }
-.adm-header-link:hover { color: #ffffff; text-decoration: underline; }
+@media (hover: hover) and (pointer: fine) {
+  .adm-header-link:hover { color: #ffffff; text-decoration: underline; }
+}
 .adm-user { color: #d7deec; padding-left: 0.75rem; border-left: 1px solid rgba(255, 255, 255, 0.25); }
 .adm-logout {
   padding: 0.4rem 0.85rem; border-radius: var(--radius-md); font-weight: 600; font-size: 0.85rem;
   background: transparent; color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.45); cursor: pointer;
-  transition: background-color 160ms ease, border-color 160ms ease, transform 120ms var(--ease-out);
+  transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out), transform 120ms var(--ease-out);
 }
-.adm-logout:hover { background: rgba(255, 255, 255, 0.1); border-color: #ffffff; }
+@media (hover: hover) and (pointer: fine) {
+  .adm-logout:hover { background: rgba(255, 255, 255, 0.1); border-color: #ffffff; }
+}
 .adm-header :focus-visible { outline-color: var(--color-gold); }
 
 .adm-main { max-width: 1200px; margin: 0 auto; padding: 1.25rem 1rem 3rem; display: flex; flex-direction: column; gap: 1.25rem; }
@@ -1391,9 +1409,11 @@ select:focus:not(:focus-visible) {
 .adm-link {
   background: none; border: none; padding: 0.25rem 0; cursor: pointer; font-size: 0.8rem; font-weight: 500;
   color: var(--text-secondary); text-decoration: underline; text-underline-offset: 3px;
-  transition: color 160ms ease;
+  transition: color 160ms var(--ease-out), transform 120ms var(--ease-out);
 }
-.adm-link:hover { color: var(--color-accent); }
+@media (hover: hover) and (pointer: fine) {
+  .adm-link:hover { color: var(--color-accent); }
+}
 .adm-link[aria-disabled="true"] { cursor: default; opacity: 0.6; }
 
 .adm-log h2 { margin-bottom: -0.25rem; }
@@ -1740,3 +1760,52 @@ select:focus:not(:focus-visible) {
 /* Histórico: separador entre los indicadores y "Suavizado"; en celular "Suavizado" baja de renglón */
 .trend-sep { width: 1px; height: 20px; background: var(--border-color); }
 @media (max-width: 767px) { .trend-sep { display: none; } }
+
+/* Popovers de menús y selectores: escalan desde su disparador, nunca desde scale(0) */
+@keyframes popoverMenuIn {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+.menu-select-pop {
+  transform-origin: top right;
+  animation: popoverMenuIn 150ms var(--ease-out) both;
+}
+.ss-popover {
+  animation: popoverMenuIn 150ms var(--ease-out) both;
+}
+
+.menu-select-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  border: none;
+  cursor: pointer;
+  text-align: left;
+  background: transparent;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 120ms var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .menu-select-item:not([aria-checked="true"]):hover {
+    background-color: var(--bg-main, #f8fafc);
+    color: var(--color-accent);
+  }
+}
+
+.filters-btn {
+  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out), border-color 160ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.filters-btn-clear {
+  background: white;
+  color: var(--text-secondary, #64748b);
+  border: 1px solid var(--border-color, #e2e8f0);
+}
+@media (hover: hover) and (pointer: fine) {
+  .filters-btn-clear:hover {
+    background: #fef2f2;
+    color: #dc2626;
+    border-color: #fca5a5;
+  }
+  .filters-btn-apply[data-pending="true"]:hover {
+    transform: translateY(-1px);
+  }
+}

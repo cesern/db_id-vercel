@@ -107,6 +107,7 @@ const ExportMenu = ({ elementRef, imageFilename, onDownloadCSV, onCopyTable, isT
           aria-label={label}
           ref={listRef}
           onKeyDown={menuArrows}
+          className="menu-select-pop"
           style={{
           position: 'absolute',
           top: '38px',
@@ -122,30 +123,15 @@ const ExportMenu = ({ elementRef, imageFilename, onDownloadCSV, onCopyTable, isT
           <button
             type="button"
             role="menuitem"
+            className="menu-select-item"
             onClick={handleExportCSV}
             style={{
-              display: 'flex',
-              alignItems: 'center',
               gap: '8px',
-              width: '100%',
               padding: '8px 12px',
-              border: 'none',
               borderRadius: '6px',
-              background: 'transparent',
               fontSize: '0.8rem',
               fontWeight: 500,
-              color: 'var(--text-primary, #1e293b)',
-              textAlign: 'left',
-              cursor: 'pointer',
-              transition: 'background 0.15s ease'
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.background = 'var(--bg-main, #f8fafc)';
-              e.currentTarget.style.color = 'var(--color-accent)';
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.background = 'transparent';
-              e.currentTarget.style.color = 'var(--text-primary, #1e293b)';
+              color: 'var(--text-primary, #1e293b)'
             }}
           >
             <svg
@@ -171,31 +157,16 @@ const ExportMenu = ({ elementRef, imageFilename, onDownloadCSV, onCopyTable, isT
           {onCopyTable && (
             <button
               type="button"
-            role="menuitem"
+              role="menuitem"
+              className="menu-select-item"
               onClick={handleCopyTable}
               style={{
-                display: 'flex',
-                alignItems: 'center',
                 gap: '8px',
-                width: '100%',
                 padding: '8px 12px',
-                border: 'none',
                 borderRadius: '6px',
-                background: 'transparent',
                 fontSize: '0.8rem',
                 fontWeight: 500,
-                color: 'var(--text-primary, #1e293b)',
-                textAlign: 'left',
-                cursor: 'pointer',
-                transition: 'background 0.15s ease'
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.background = 'var(--bg-main, #f8fafc)';
-                e.currentTarget.style.color = 'var(--color-accent)';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.background = 'transparent';
-                e.currentTarget.style.color = 'var(--text-primary, #1e293b)';
+                color: 'var(--text-primary, #1e293b)'
               }}
             >
               <svg
@@ -219,31 +190,16 @@ const ExportMenu = ({ elementRef, imageFilename, onDownloadCSV, onCopyTable, isT
           {!isTable && (
             <button
               type="button"
-            role="menuitem"
+              role="menuitem"
+              className="menu-select-item"
               onClick={handleExportPNG}
               style={{
-                display: 'flex',
-                alignItems: 'center',
                 gap: '8px',
-                width: '100%',
                 padding: '8px 12px',
-                border: 'none',
                 borderRadius: '6px',
-                background: 'transparent',
                 fontSize: '0.8rem',
                 fontWeight: 500,
-                color: 'var(--text-primary, #1e293b)',
-                textAlign: 'left',
-                cursor: 'pointer',
-                transition: 'background 0.15s ease'
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.background = 'var(--bg-main, #f8fafc)';
-                e.currentTarget.style.color = 'var(--color-accent)';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.background = 'transparent';
-                e.currentTarget.style.color = 'var(--text-primary, #1e293b)';
+                color: 'var(--text-primary, #1e293b)'
               }}
             >
               <svg

@@ -41,6 +41,7 @@ const MenuSelect = ({ value, options, onChange, title, prefix = '' }) => {
       <button
         type="button"
         ref={trigRef}
+        className="filters-btn"
         onClick={() => setIsOpen(v => !v)}
         title={title}
         aria-haspopup="menu"
@@ -77,16 +78,15 @@ const MenuSelect = ({ value, options, onChange, title, prefix = '' }) => {
                 key={o.value}
                 role="menuitemradio"
                 aria-checked={selected}
+                className="menu-select-item"
                 onClick={() => { onChange(o.value); setIsOpen(false); }}
                 style={{
-                  display: 'flex', alignItems: 'center', gap: '0.5rem', width: '100%',
-                  padding: '0.45rem 0.6rem', border: 'none', borderRadius: '7px',
-                  cursor: 'pointer', fontSize: '0.8rem', fontWeight: selected ? 700 : 500,
+                  gap: '0.5rem',
+                  padding: '0.45rem 0.6rem', borderRadius: '7px',
+                  fontSize: '0.8rem', fontWeight: selected ? 700 : 500,
                   color: selected ? 'var(--color-accent)' : 'var(--text-primary)',
                   background: selected ? 'var(--color-accent-light, #eceef5)' : 'transparent'
                 }}
-                onMouseEnter={e => { if (!selected) e.currentTarget.style.backgroundColor = 'var(--bg-main)'; }}
-                onMouseLeave={e => { if (!selected) e.currentTarget.style.backgroundColor = 'transparent'; }}
               >
                 <span style={{ width: '1rem', fontWeight: 800 }}>{selected ? '✓' : ''}</span>
                 {o.label}
