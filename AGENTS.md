@@ -166,10 +166,9 @@ python -m pytest
 
 ## 10. Build / deploy
 
-- Railway (despliegue real, admin apagado): backend `cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT` + frontend estático con `VITE_API_URL`. Datos por push de `.parquet` (flujo offline). Encender el admin: `ENABLE_ADMIN/ADMIN_USER/ADMIN_PASSWORD_HASH/JWT_SECRET/CORS_ORIGINS` (+ volumen en `DATA_STORE_DIR`, `TRUST_PROXY=true`) y build con `VITE_ENABLE_ADMIN=true`; la guía paso a paso está en `docs/privado/` (gitignored, no documentar su contenido aquí).
-- `render.yaml` eliminado (2026-09-27): el despliegue real es Railway.
+- Vercel (despliegue real, admin apagado): `vercel.json` compila `frontend/dist` y enruta `/api/*` a `api/index.py` (FastAPI + DuckDB sin `pandas`/`numpy` para mantenerse debajo de 225 MB). Datos por push de `.parquet` (flujo offline). El panel `/admin` no es compatible con Vercel Serverless (filesystem efímero y límite de 4.5 MB por petición); si se usa en un servidor propio, encender con `ENABLE_ADMIN/ADMIN_USER/ADMIN_PASSWORD_HASH/JWT_SECRET/CORS_ORIGINS` (+ volumen en `DATA_STORE_DIR`, `TRUST_PROXY=true`) y build con `VITE_ENABLE_ADMIN=true` (guía en `docs/privado/`, gitignored).
 - Un solo proceso/worker de uvicorn (ver §13).
-- `vite.config.js`: solo `plugins:[react()], server.host 0.0.0.0, preview.host 0.0.0.0`. Sin proxy. `npm run build = vite build`, `preview = vite preview`.
+- `vite.config.js`: `plugins:[react()]`, `manualChunks` para librerías de visualización, `server.host 0.0.0.0`, `preview.host 0.0.0.0`. Sin proxy. `npm run build = vite build`, `preview = vite preview`.
 - Persistencia: `parquet/` del repo commiteado (semilla); `storage/parquet/*.json` (resúmenes) y `storage/uploads/` ignorados (`backend/.gitignore`). Sin volumen, lo publicado desde el admin se pierde al redesplegar (`GET /datasets` → `persistent:false`, aviso ámbar en el panel).
 
 ## 11. Convenciones del proyecto

@@ -47,6 +47,19 @@ else:
         allow_headers=["*"],
     )
 
+@app.middleware("http")
+async def add_public_cache_headers(request, call_next):
+    response = await call_next(request)
+    if (
+        not ADMIN_ACTIVE
+        and request.method == "GET"
+        and request.url.path.startswith("/api/")
+        and response.status_code == 200
+        and "cache-control" not in response.headers
+    ):
+        response.headers["Cache-Control"] = "public, s-maxage=3600, stale-while-revalidate=86400"
+    return response
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 REPO_PARQUET_DIR = BASE_DIR / "storage" / "parquet"
 PARQUET_DIR = Path(settings.published_dir)
@@ -111,11 +124,32 @@ def _anio_pob_cercano(y: int, avail_years) -> Optional[int]:
         return y
     return min(avail_years, key=lambda x: abs(x - y))
 
+def _cargar_catalogo_dataset(ds: str):
+    """Carga bajo demanda el catálogo de lugares de un conjunto para acelerar el cold start."""
+    if ds in CACHE_CATALOGO:
+        return CACHE_CATALOGO[ds]
+    if not (PARQUET_DIR / f"{ds}.parquet").exists():
+        return {}
+    cols = [r[1] for r in db.cursor().execute(f"PRAGMA table_info({ds})").fetchall()]
+    ent_rows = db.cursor().execute(
+        f'SELECT DISTINCT "Año", Entidad FROM {ds} WHERE Entidad IS NOT NULL AND "Año" IS NOT NULL'
+    ).fetchall()
+    entrada = {"entidades": {(int(a), str(e)) for a, e in ent_rows}}
+    if "Municipio" in cols:
+        mun_rows = db.cursor().execute(
+            f'SELECT DISTINCT "Año", Entidad, Municipio FROM {ds} '
+            f'WHERE Municipio IS NOT NULL AND Entidad IS NOT NULL AND "Año" IS NOT NULL'
+        ).fetchall()
+        entrada["municipios"] = {(int(a), str(e), str(m)) for a, e, m in mun_rows}
+    CACHE_CATALOGO[ds] = entrada
+    return entrada
+
 def reload_duckdb_views(strict: bool = False):
     """Recrea las vistas y caches. Con `strict`, un error en los caches se relanza
     (lo usa el admin para revertir una publicación que deja el tablero roto)."""
     global CACHE_POB_ENT, CACHE_ENT_MAP, CACHE_MUN_MAP, CACHE_MUN_POB, CACHE_ANIO_RECIENTE, CACHE_MES_FINAL, CACHE_CATALOGO
     CACHE_SIN_POB.clear()
+    CACHE_CATALOGO.clear()
     # Drop existing views to recreate them
     views_to_drop = ["delitos", "victimas", "victimas_mun", "poblacion"]
     for v in views_to_drop:
@@ -189,24 +223,11 @@ def reload_duckdb_views(strict: bool = False):
             mes_final[ds] = {int(a): int(n) for a, n in rows if a is not None and n is not None}
         CACHE_MES_FINAL = mes_final
 
-        # Catálogo de lugares de cada conjunto (una consulta al cargar; después todo es en memoria)
-        catalogo = {}
-        for ds in ("delitos", "victimas", "victimas_mun"):
-            if not (PARQUET_DIR / f"{ds}.parquet").exists():
-                continue
-            cols = [r[1] for r in db.cursor().execute(f"PRAGMA table_info({ds})").fetchall()]
-            ent_rows = db.cursor().execute(
-                f'SELECT DISTINCT "Año", Entidad FROM {ds} WHERE Entidad IS NOT NULL AND "Año" IS NOT NULL'
-            ).fetchall()
-            entrada = {"entidades": {(int(a), str(e)) for a, e in ent_rows}}
-            if "Municipio" in cols:
-                mun_rows = db.cursor().execute(
-                    f'SELECT DISTINCT "Año", Entidad, Municipio FROM {ds} '
-                    f'WHERE Municipio IS NOT NULL AND Entidad IS NOT NULL AND "Año" IS NOT NULL'
-                ).fetchall()
-                entrada["municipios"] = {(int(a), str(e), str(m)) for a, e, m in mun_rows}
-            catalogo[ds] = entrada
-        CACHE_CATALOGO = catalogo
+        # En modo estricto (publicación en admin) precargamos todo para validar; en arranque
+        # normal se carga bajo demanda por conjunto en _cargar_catalogo_dataset().
+        if strict:
+            for ds in ("delitos", "victimas", "victimas_mun"):
+                _cargar_catalogo_dataset(ds)
     except Exception as e:
         print("Error populating backend cache:", e)
         if strict:
@@ -266,7 +287,7 @@ def _sin_relleno(rows, altoImpacto) -> bool:
 
 def _completar_lugares(dataset: DatasetEnum, rows: list, nivel: str, anio, entidad, meses, altoImpacto) -> list:
     """Añade con total 0 las entidades o municipios del catálogo que no vinieron en la consulta."""
-    cat = CACHE_CATALOGO.get(dataset.value, {}).get(nivel)
+    cat = _cargar_catalogo_dataset(dataset.value).get(nivel)
     if cat is None or _sin_relleno(rows, altoImpacto):
         return rows
     if anio is not None:
@@ -341,7 +362,7 @@ def _periodos_publicados(dataset: DatasetEnum, temporalidad: str, meses: Optiona
 def _completar_ranking_municipios(dataset: DatasetEnum, rows: list, temporalidad: str, meses: Optional[str], metric_type: str = "absolute") -> list:
     """Ranking municipal: los municipios del catálogo sin fila entran con total 0 en cada periodo
     publicado (victimas_mun no trae ceros; sin esto "de N" contaría solo a los que tienen filas)."""
-    cat = CACHE_CATALOGO.get(dataset.value, {}).get("municipios")
+    cat = _cargar_catalogo_dataset(dataset.value).get("municipios")
     periodos = _periodos_publicados(dataset, temporalidad, meses)
     if cat is None or not periodos:
         return rows

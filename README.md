@@ -81,7 +81,7 @@ Hay dos caminos; ambos terminan en los mismos cuatro archivos:
    # o en Windows: convertir_datos.bat
    ```
    Por defecto escribe en `backend/storage/parquet/`.
-2. Revisar el tablero en local, hacer commit de los `.parquet` y push. El despliegue (p. ej. Railway) se reconstruye con los nuevos archivos.
+2. Revisar el tablero en local, hacer commit de los `.parquet` y push. El despliegue en Vercel se reconstruye automáticamente con los nuevos archivos.
 
 El servidor ya no ejecuta el ETL ni recibe CSV.
 
