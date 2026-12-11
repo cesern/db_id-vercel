@@ -6,9 +6,9 @@ from pathlib import Path
 import json
 import time
 import unicodedata
+from collections import Counter, defaultdict
 from datetime import datetime
 import duckdb
-import pandas as pd
 from app.config import admin_config_problems, settings
 
 class DatasetEnum(str, Enum):
@@ -54,16 +54,15 @@ PARQUET_DIR = Path(settings.published_dir)
 # Initialize DuckDB in-memory and create views to parquet files
 db = duckdb.connect(':memory:')
 
-# Global pandas dataframes for cache
-CACHE_POB_DF = None
-CACHE_ENT_MAP = None
-CACHE_MERGED_POP = None
-CACHE_MUN_MAP = None
-CACHE_MUN_POB_DF = None
+# Global dicts/sets for cache (sin pandas para mantener el despliegue ligero)
+CACHE_POB_ENT = None       # {Año_Pob: {CLAVE_ENT: pop}}
+CACHE_ENT_MAP = None       # {Entidad: Clave_Ent}
+CACHE_MUN_MAP = None       # {(Entidad, Municipio): Cve. Municipio}
+CACHE_MUN_POB = None       # {Año_Pob: {CLAVE: pop}}
 CACHE_ANIO_RECIENTE = None
 # Último mes con datos por conjunto y año, SIN filtros: {dataset: {año: mes 1-12}}
 CACHE_MES_FINAL = {}
-# Catálogo de lugares por conjunto y año: {dataset: {"entidades": df[Año, Entidad], "municipios": df[Año, Entidad, Municipio]}}.
+# Catálogo de lugares por conjunto y año: {dataset: {"entidades": set[(Año, Entidad)], "municipios": set[(Año, Entidad, Municipio)]}}.
 # Algunos conjuntos (victimas_mun) no traen filas en cero: con él se completan los lugares que faltan.
 CACHE_CATALOGO = {}
 MES_NUM = {m: i for i, m in enumerate(
@@ -72,30 +71,50 @@ MES_NUM = {m: i for i, m in enumerate(
 # Filas de municipio que no son un municipio: no se clasifican en el ranking
 # (se compara sin mayúsculas: el SESNSP escribe "No especificado" y "No Especificado")
 NO_MUNICIPIO = {"no especificado", "otros municipios"}
-# {dataset: df[Año, Entidad, Municipio]} sin población CONAPO; se calcula al primer uso
+# {dataset: set[(Año, Entidad, Municipio)]} sin población CONAPO; se calcula al primer uso
 CACHE_SIN_POB = {}
 
-def _no_municipio(serie):
-    """Máscara de las filas cuyo "municipio" es una categoría residual."""
-    return serie.astype(str).str.strip().str.casefold().isin(NO_MUNICIPIO)
+def _es_no_municipio(nombre) -> bool:
+    """True si el nombre de municipio es una categoría residual."""
+    return str(nombre).strip().casefold() in NO_MUNICIPIO
 
-def _municipios_sin_poblacion(dataset):
+def _municipios_sin_poblacion(dataset) -> set:
     """Municipios (por año) sin población: en tasa no se clasifican."""
     if dataset.value not in CACHE_SIN_POB:
-        CACHE_SIN_POB[dataset.value] = db.cursor().execute(f"""
+        rows = db.cursor().execute(f"""
             SELECT a.anio AS "Año", a.Entidad, a.Municipio
             FROM (SELECT "Año" AS anio, Entidad, Municipio, MAX("Cve. Municipio") AS cve
                   FROM {dataset.value} GROUP BY 1, 2, 3) a
             LEFT JOIN (SELECT AÑO, CLAVE, MAX(POB_MIT_MUN) AS pop FROM poblacion GROUP BY AÑO, CLAVE) p
               ON p.AÑO = a.anio AND p.CLAVE = a.cve
             WHERE COALESCE(p.pop, 0) <= 0
-        """).df()
+        """).fetchall()
+        CACHE_SIN_POB[dataset.value] = {(int(a), str(e), str(m)) for a, e, m in rows if a is not None}
     return CACHE_SIN_POB[dataset.value]
+
+def _asignar_rank_min(valores) -> list[int]:
+    """Asigna rango con método 'min' (1, 1, 3...) sobre una secuencia ordenada descendentemente."""
+    ranks = []
+    prev_val = None
+    prev_rank = 1
+    for i, val in enumerate(valores, start=1):
+        if i == 1 or val != prev_val:
+            prev_rank = i
+            prev_val = val
+        ranks.append(prev_rank)
+    return ranks
+
+def _anio_pob_cercano(y: int, avail_years) -> Optional[int]:
+    if not avail_years:
+        return None
+    if y in avail_years:
+        return y
+    return min(avail_years, key=lambda x: abs(x - y))
 
 def reload_duckdb_views(strict: bool = False):
     """Recrea las vistas y caches. Con `strict`, un error en los caches se relanza
     (lo usa el admin para revertir una publicación que deja el tablero roto)."""
-    global CACHE_POB_DF, CACHE_ENT_MAP, CACHE_MERGED_POP, CACHE_MUN_MAP, CACHE_MUN_POB_DF, CACHE_ANIO_RECIENTE, CACHE_MES_FINAL, CACHE_CATALOGO
+    global CACHE_POB_ENT, CACHE_ENT_MAP, CACHE_MUN_MAP, CACHE_MUN_POB, CACHE_ANIO_RECIENTE, CACHE_MES_FINAL, CACHE_CATALOGO
     CACHE_SIN_POB.clear()
     # Drop existing views to recreate them
     views_to_drop = ["delitos", "victimas", "victimas_mun", "poblacion"]
@@ -118,21 +137,38 @@ def reload_duckdb_views(strict: bool = False):
     # Warm up caches for high-performance in-memory joins
     try:
         if (PARQUET_DIR / "pob_municipios.parquet").exists():
-            CACHE_POB_DF = db.cursor().execute('SELECT CLAVE_ENT, AÑO as Año_Pob, MAX(POB_MIT_ENT) as pop FROM poblacion GROUP BY CLAVE_ENT, AÑO').df()
-            CACHE_POB_DF['CLAVE_ENT'] = CACHE_POB_DF['CLAVE_ENT'].astype(int)
-            CACHE_POB_DF['Año_Pob'] = CACHE_POB_DF['Año_Pob'].astype(int)
-            
-            CACHE_MUN_POB_DF = db.cursor().execute('SELECT CLAVE, AÑO as Año_Pob, MAX(POB_MIT_MUN) as pop FROM poblacion GROUP BY CLAVE, AÑO').df()
-            CACHE_MUN_POB_DF['CLAVE'] = CACHE_MUN_POB_DF['CLAVE'].astype(int)
-            CACHE_MUN_POB_DF['Año_Pob'] = CACHE_MUN_POB_DF['Año_Pob'].astype(int)
-        
+            pob_ent = defaultdict(dict)
+            for cve_ent, anio_pob, pop in db.cursor().execute(
+                'SELECT CLAVE_ENT, AÑO as Año_Pob, MAX(POB_MIT_ENT) as pop FROM poblacion GROUP BY CLAVE_ENT, AÑO'
+            ).fetchall():
+                if cve_ent is not None and anio_pob is not None and pop is not None:
+                    pob_ent[int(anio_pob)][int(cve_ent)] = float(pop)
+            CACHE_POB_ENT = dict(pob_ent)
+
+            pob_mun = defaultdict(dict)
+            for cve, anio_pob, pop in db.cursor().execute(
+                'SELECT CLAVE, AÑO as Año_Pob, MAX(POB_MIT_MUN) as pop FROM poblacion GROUP BY CLAVE, AÑO'
+            ).fetchall():
+                if cve is not None and anio_pob is not None and pop is not None:
+                    pob_mun[int(anio_pob)][int(cve)] = float(pop)
+            CACHE_MUN_POB = dict(pob_mun)
+
         if (PARQUET_DIR / "delitos.parquet").exists():
-            CACHE_ENT_MAP = db.cursor().execute('SELECT Entidad, Clave_Ent FROM delitos WHERE Entidad IS NOT NULL GROUP BY Entidad, Clave_Ent').df()
-            CACHE_ENT_MAP['Clave_Ent'] = CACHE_ENT_MAP['Clave_Ent'].astype(int)
-            
-            CACHE_MUN_MAP = db.cursor().execute('SELECT Entidad, Municipio, "Cve. Municipio" FROM delitos WHERE Municipio IS NOT NULL GROUP BY Entidad, Municipio, "Cve. Municipio"').df()
-            if 'Cve. Municipio' in CACHE_MUN_MAP.columns:
-                CACHE_MUN_MAP['Cve. Municipio'] = CACHE_MUN_MAP['Cve. Municipio'].astype(int)
+            CACHE_ENT_MAP = {
+                str(ent): int(cve)
+                for ent, cve in db.cursor().execute(
+                    'SELECT Entidad, Clave_Ent FROM delitos WHERE Entidad IS NOT NULL GROUP BY Entidad, Clave_Ent'
+                ).fetchall()
+                if ent is not None and cve is not None
+            }
+
+            CACHE_MUN_MAP = {
+                (str(ent), str(mun)): int(cve)
+                for ent, mun, cve in db.cursor().execute(
+                    'SELECT Entidad, Municipio, "Cve. Municipio" FROM delitos WHERE Municipio IS NOT NULL GROUP BY Entidad, Municipio, "Cve. Municipio"'
+                ).fetchall()
+                if ent is not None and mun is not None and cve is not None
+            }
 
             res = db.cursor().execute('SELECT MAX("Año") FROM delitos').fetchone()
             CACHE_ANIO_RECIENTE = int(res[0]) if res and res[0] is not None else None
@@ -159,17 +195,18 @@ def reload_duckdb_views(strict: bool = False):
             if not (PARQUET_DIR / f"{ds}.parquet").exists():
                 continue
             cols = [r[1] for r in db.cursor().execute(f"PRAGMA table_info({ds})").fetchall()]
-            entrada = {"entidades": db.cursor().execute(
-                f'SELECT DISTINCT "Año", Entidad FROM {ds} WHERE Entidad IS NOT NULL AND "Año" IS NOT NULL').df()}
+            ent_rows = db.cursor().execute(
+                f'SELECT DISTINCT "Año", Entidad FROM {ds} WHERE Entidad IS NOT NULL AND "Año" IS NOT NULL'
+            ).fetchall()
+            entrada = {"entidades": {(int(a), str(e)) for a, e in ent_rows}}
             if "Municipio" in cols:
-                entrada["municipios"] = db.cursor().execute(
+                mun_rows = db.cursor().execute(
                     f'SELECT DISTINCT "Año", Entidad, Municipio FROM {ds} '
-                    f'WHERE Municipio IS NOT NULL AND Entidad IS NOT NULL AND "Año" IS NOT NULL').df()
+                    f'WHERE Municipio IS NOT NULL AND Entidad IS NOT NULL AND "Año" IS NOT NULL'
+                ).fetchall()
+                entrada["municipios"] = {(int(a), str(e), str(m)) for a, e, m in mun_rows}
             catalogo[ds] = entrada
         CACHE_CATALOGO = catalogo
-
-        if CACHE_ENT_MAP is not None and CACHE_POB_DF is not None:
-            CACHE_MERGED_POP = pd.merge(CACHE_ENT_MAP, CACHE_POB_DF, left_on='Clave_Ent', right_on='CLAVE_ENT')
     except Exception as e:
         print("Error populating backend cache:", e)
         if strict:
@@ -223,61 +260,70 @@ def _periodo_publicado(dataset: DatasetEnum, anio, meses: Optional[str]) -> bool
     pedidos = _meses_pedidos(meses)
     return True if pedidos is None else any(m <= mes_final for m in pedidos)
 
-def _sin_relleno(df_res, altoImpacto) -> bool:
+def _sin_relleno(rows, altoImpacto) -> bool:
     # Alto impacto sin delitos válidos devuelve vacío a propósito (vacío = vacío)
-    return altoImpacto is not None and df_res.empty
+    return altoImpacto is not None and len(rows) == 0
 
-def _completar_lugares(dataset: DatasetEnum, df_res, nivel: str, anio, entidad, meses, altoImpacto):
+def _completar_lugares(dataset: DatasetEnum, rows: list, nivel: str, anio, entidad, meses, altoImpacto) -> list:
     """Añade con total 0 las entidades o municipios del catálogo que no vinieron en la consulta."""
     cat = CACHE_CATALOGO.get(dataset.value, {}).get(nivel)
-    if cat is None or _sin_relleno(df_res, altoImpacto):
-        return df_res
-    claves = ['Entidad'] if nivel == 'entidades' else ['Municipio', 'Entidad']
+    if cat is None or _sin_relleno(rows, altoImpacto):
+        return rows
     if anio is not None:
         if not _periodo_publicado(dataset, anio, meses):
-            return df_res
-        base = cat[cat['Año'] == int(anio)]
+            return rows
+        y = int(anio)
+        filtrados = [item for item in cat if item[0] == y]
     else:
-        base = cat
-    if nivel == 'municipios' and entidad is not None and entidad != 'All':
-        base = base[base['Entidad'] == entidad]
-    base = base[claves].drop_duplicates()
-    if len(base) <= len(df_res):
-        return df_res  # ya viene completo (p. ej. delitos): sin trabajo extra
-    out = base.merge(df_res, on=claves, how='left')
-    out['total'] = out['total'].fillna(0)
-    return out
+        filtrados = cat
 
-def _completar_anios(dataset: DatasetEnum, df_res, meses, altoImpacto):
+    if nivel == 'entidades':
+        claves_cat = {(e,) for _, e in filtrados}
+        if len(claves_cat) <= len(rows):
+            return rows
+        presentes = {str(r[0]): (float(r[1]) if r[1] is not None else 0.0) for r in rows}
+        return [(e, presentes.get(e, 0.0)) for (e,) in claves_cat]
+    else:
+        if entidad is not None and entidad != 'All':
+            filtrados = [item for item in filtrados if item[1] == entidad]
+        claves_cat = {(m, e) for _, e, m in filtrados}
+        if len(claves_cat) <= len(rows):
+            return rows
+        presentes = {(str(r[0]), str(r[1])): (float(r[2]) if r[2] is not None else 0.0) for r in rows}
+        return [(m, e, presentes.get((m, e), 0.0)) for (m, e) in claves_cat]
+
+def _completar_anios(dataset: DatasetEnum, rows: list, meses, altoImpacto) -> list:
     """Añade con total 0 los años publicados que no vinieron en la consulta."""
     publicados = CACHE_MES_FINAL.get(dataset.value, {})
-    if not publicados or _sin_relleno(df_res, altoImpacto):
-        return df_res
-    presentes = set(int(a) for a in df_res['Año'])
+    if not publicados or _sin_relleno(rows, altoImpacto):
+        return rows
+    presentes = {int(a) for a, _ in rows}
     faltan = [a for a in sorted(publicados) if a not in presentes and _periodo_publicado(dataset, a, meses)]
     if not faltan:
-        return df_res
-    extra = pd.DataFrame({'Año': faltan, 'total': [0] * len(faltan)})
-    return pd.concat([df_res, extra], ignore_index=True).sort_values('Año')
+        return rows
+    out = [(int(a), float(t) if t is not None else 0.0) for a, t in rows]
+    out.extend((a, 0.0) for a in faltan)
+    out.sort(key=lambda x: x[0])
+    return out
 
-def _completar_meses(dataset: DatasetEnum, df_res, meses, altoImpacto):
+def _completar_meses(dataset: DatasetEnum, rows: list, meses, altoImpacto):
     """Serie mensual sobre los meses publicados: los que no vinieron valen 0 y los futuros no existen.
-    Devuelve (df, completo); con completo=False se aplica el recorte anterior."""
+    Devuelve (lista, completo); con completo=False se aplica el recorte anterior."""
     publicados = CACHE_MES_FINAL.get(dataset.value, {})
-    if not publicados or _sin_relleno(df_res, altoImpacto):
-        return df_res, False
+    if not publicados or _sin_relleno(rows, altoImpacto):
+        return rows, False
     pedidos = _meses_pedidos(meses)
     nombre = {n: m for m, n in MES_NUM.items()}
-    rejilla = pd.DataFrame(
-        [(a, nombre[n]) for a in sorted(publicados) for n in range(1, publicados[a] + 1)
-         if pedidos is None or n in pedidos],
-        columns=['Año', 'Mes'])
-    if rejilla.empty:
-        return df_res, False
-    df_res = df_res.assign(Mes=df_res['Mes'].astype(str))
-    out = rejilla.merge(df_res, on=['Año', 'Mes'], how='left')
-    out['total'] = out['total'].fillna(0)
-    return out, True
+    rejilla = [
+        (a, nombre[n])
+        for a in sorted(publicados)
+        for n in range(1, publicados[a] + 1)
+        if pedidos is None or n in pedidos
+    ]
+    if not rejilla:
+        return rows, False
+    presentes = {(int(a), str(m)): (float(t) if t is not None else 0.0) for a, m, t in rows}
+    return [(a, m, presentes.get((a, m), 0.0)) for a, m in rejilla], True
 
 def _periodos_publicados(dataset: DatasetEnum, temporalidad: str, meses: Optional[str]) -> dict:
     """{año: [periodos]} ya publicados: "AAAA" en anual/acumulado, "AAAA-MM" en mensual."""
@@ -292,27 +338,35 @@ def _periodos_publicados(dataset: DatasetEnum, temporalidad: str, meses: Optiona
             out[anio] = [str(anio)]
     return out
 
-def _completar_ranking_municipios(dataset: DatasetEnum, df, temporalidad: str, meses: Optional[str], metric_type: str = "absolute"):
+def _completar_ranking_municipios(dataset: DatasetEnum, rows: list, temporalidad: str, meses: Optional[str], metric_type: str = "absolute") -> list:
     """Ranking municipal: los municipios del catálogo sin fila entran con total 0 en cada periodo
     publicado (victimas_mun no trae ceros; sin esto "de N" contaría solo a los que tienen filas)."""
     cat = CACHE_CATALOGO.get(dataset.value, {}).get("municipios")
     periodos = _periodos_publicados(dataset, temporalidad, meses)
     if cat is None or not periodos:
-        return df
-    cat = cat[~_no_municipio(cat['Municipio'])]
-    if metric_type == "rate":
-        # Sin población no hay tasa: tampoco entran con 0 por el relleno
-        sin_pob = _municipios_sin_poblacion(dataset)
-        if not sin_pob.empty:
-            marca = cat.merge(sin_pob.astype({'Año': cat['Año'].dtype}), on=['Año', 'Entidad', 'Municipio'], how='left', indicator=True)
-            cat = marca[marca['_merge'] == 'left_only'].drop(columns='_merge')
-    per = pd.DataFrame([(a, pp) for a, lista in periodos.items() for pp in lista], columns=['Año', 'period'])
-    rejilla = cat.merge(per, on='Año')[['period', 'Año', 'Entidad', 'Municipio']]
-    if len(rejilla) <= len(df):
-        return df  # conjunto denso (delitos): ya vienen todos
-    out = rejilla.merge(df[['period', 'Entidad', 'Municipio', 'total']], on=['period', 'Entidad', 'Municipio'], how='left')
-    out['total'] = out['total'].fillna(0.0)
-    out['name'] = out['Municipio'].astype(str) + ', ' + out['Entidad'].astype(str)
+        return rows
+    sin_pob = _municipios_sin_poblacion(dataset) if metric_type == "rate" else set()
+    rejilla = []
+    for anio, ent, mun in cat:
+        if _es_no_municipio(mun):
+            continue
+        if metric_type == "rate" and (anio, ent, mun) in sin_pob:
+            continue
+        for pp in periodos.get(anio, ()):
+            rejilla.append((pp, ent, mun))
+    if len(rejilla) <= len(rows):
+        return rows  # conjunto denso (delitos): ya vienen todos
+    presentes = {(r["period"], r["entidad"], r["municipio"]): r["total"] for r in rows}
+    out = []
+    for pp, ent, mun in rejilla:
+        val = presentes.get((pp, ent, mun), 0.0)
+        out.append({
+            "period": pp,
+            "entidad": ent,
+            "municipio": mun,
+            "name": f"{mun}, {ent}",
+            "total": float(val),
+        })
     return out
 
 def get_columns(dataset_name: str) -> list[str]:
@@ -327,65 +381,64 @@ def anio_por_defecto() -> int:
 
 def get_poblacion_valor(anio: int, entidad: Optional[str] = "All", municipio: Optional[str] = "All") -> int:
     y = int(anio) if anio is not None else anio_por_defecto()
-    
+
     # 1. Resolve closest year using cached years if available
-    if CACHE_POB_DF is not None:
-        avail_years = sorted(CACHE_POB_DF['Año_Pob'].unique())
-        if avail_years and y not in avail_years:
-            y = min(avail_years, key=lambda x: abs(x - y))
+    if CACHE_POB_ENT is not None:
+        y = _anio_pob_cercano(y, CACHE_POB_ENT.keys())
+        if y is None:
+            return 0
     else:
         try:
-            query_years = "SELECT DISTINCT AÑO FROM poblacion"
-            avail_years = [r[0] for r in db.cursor().execute(query_years).fetchall()]
-            if not avail_years: return 0
-            if y not in avail_years:
-                y = min(avail_years, key=lambda x: abs(x - y))
+            avail_years = [int(r[0]) for r in db.cursor().execute("SELECT DISTINCT AÑO FROM poblacion").fetchall() if r[0] is not None]
+            y = _anio_pob_cercano(y, avail_years)
+            if y is None:
+                return 0
         except Exception:
             return 0
 
     # 2. Municipality level
     if municipio and municipio != "All" and entidad and entidad != "All":
-        if CACHE_MUN_MAP is not None and CACHE_MUN_POB_DF is not None:
-            row = CACHE_MUN_MAP[(CACHE_MUN_MAP['Entidad'] == entidad) & (CACHE_MUN_MAP['Municipio'] == municipio)]
-            if not row.empty:
-                cve_mun = int(row.iloc[0]['Cve. Municipio'])
-                pop_res = CACHE_MUN_POB_DF[(CACHE_MUN_POB_DF['Año_Pob'] == y) & (CACHE_MUN_POB_DF['CLAVE'] == cve_mun)]
-                if not pop_res.empty:
-                    return int(pop_res.iloc[0]['pop'])
+        if CACHE_MUN_MAP is not None and CACHE_MUN_POB is not None:
+            cve_mun = CACHE_MUN_MAP.get((entidad, municipio))
+            if cve_mun is not None:
+                pop = CACHE_MUN_POB.get(y, {}).get(cve_mun)
+                if pop is not None:
+                    return int(pop)
             return 0
         else:
             res = db.cursor().execute('SELECT "Cve. Municipio" FROM delitos WHERE Entidad = ? AND Municipio = ? LIMIT 1', [entidad, municipio]).fetchone()
             if res and res[0] is not None:
                 cve_mun = int(res[0])
                 pop_res = db.cursor().execute('SELECT MAX(POB_MIT_MUN) FROM poblacion WHERE AÑO = ? AND CLAVE = ?', [y, cve_mun]).fetchone()
-                if pop_res and pop_res[0]: return int(pop_res[0])
+                if pop_res and pop_res[0]:
+                    return int(pop_res[0])
             return 0
-        
+
     # 3. Entity level
     if entidad and entidad != "All":
-        if CACHE_ENT_MAP is not None and CACHE_POB_DF is not None:
-            row = CACHE_ENT_MAP[CACHE_ENT_MAP['Entidad'] == entidad]
-            if not row.empty:
-                cve_ent = int(row.iloc[0]['Clave_Ent'])
-                pop_res = CACHE_POB_DF[(CACHE_POB_DF['Año_Pob'] == y) & (CACHE_POB_DF['CLAVE_ENT'] == cve_ent)]
-                if not pop_res.empty:
-                    return int(pop_res.iloc[0]['pop'])
+        if CACHE_ENT_MAP is not None and CACHE_POB_ENT is not None:
+            cve_ent = CACHE_ENT_MAP.get(entidad)
+            if cve_ent is not None:
+                pop = CACHE_POB_ENT.get(y, {}).get(cve_ent)
+                if pop is not None:
+                    return int(pop)
             return 0
         else:
             res = db.cursor().execute('SELECT Clave_Ent FROM delitos WHERE Entidad = ? LIMIT 1', [entidad]).fetchone()
             if res and res[0] is not None:
                 cve_ent = int(res[0])
                 pop_res = db.cursor().execute('SELECT MAX(POB_MIT_ENT) as pop FROM poblacion WHERE AÑO = ? AND CLAVE_ENT = ? GROUP BY CLAVE_ENT', [y, cve_ent]).fetchone()
-                if pop_res and pop_res[0]: return int(pop_res[0])
+                if pop_res and pop_res[0]:
+                    return int(pop_res[0])
             return 0
-        
+
     # 4. National level
-    if CACHE_POB_DF is not None:
-        pop_res = CACHE_POB_DF[CACHE_POB_DF['Año_Pob'] == y]['pop'].sum()
-        return int(pop_res)
+    if CACHE_POB_ENT is not None:
+        return int(sum(CACHE_POB_ENT.get(y, {}).values()))
     else:
         pop_res = db.cursor().execute('SELECT SUM(POB_MIT_ENT) FROM (SELECT DISTINCT CLAVE_ENT, POB_MIT_ENT FROM poblacion WHERE AÑO = ?)', [y]).fetchone()
-        if pop_res and pop_res[0]: return int(pop_res[0])
+        if pop_res and pop_res[0]:
+            return int(pop_res[0])
         return 0
 
 # --- Delitos de Alto Impacto (sección alto_impacto del dashboard, sobre dataset delitos) ---
@@ -617,50 +670,63 @@ async def obtener_incidencia_por_entidad(
     val_col = 'Víctimas' if 'victimas' in dataset.value else 'Incidencia'
     
     query = f'SELECT Entidad, SUM("{val_col}") as total FROM {dataset.value} {w_sql} GROUP BY Entidad'
-    df_res = db.cursor().execute(query, params).df()
-    df_res = _completar_lugares(dataset, df_res, 'entidades', anio, None, meses, altoImpacto)
-    
-    if df_res.empty: return []
-    
+    rows = db.cursor().execute(query, params).fetchall()
+    rows = _completar_lugares(dataset, rows, 'entidades', anio, None, meses, altoImpacto)
+
+    if not rows:
+        return []
+
     if metric_type == "rate":
         y = int(anio) if anio is not None else anio_por_defecto()
         try:
-            if CACHE_ENT_MAP is not None and CACHE_POB_DF is not None:
+            if CACHE_ENT_MAP is not None and CACHE_POB_ENT is not None:
                 ent_map = CACHE_ENT_MAP
-                pop_res = CACHE_POB_DF[CACHE_POB_DF['Año_Pob'] == y][['CLAVE_ENT', 'pop']]
-                if pop_res.empty:
-                    avail_years = sorted(CACHE_POB_DF['Año_Pob'].unique())
-                    if avail_years:
-                        closest_y = min(avail_years, key=lambda x: abs(x - y))
-                        pop_res = CACHE_POB_DF[CACHE_POB_DF['Año_Pob'] == closest_y][['CLAVE_ENT', 'pop']]
+                y_pob = _anio_pob_cercano(y, CACHE_POB_ENT.keys())
+                pop_by_cve = CACHE_POB_ENT.get(y_pob, {}) if y_pob is not None else {}
             else:
-                pop_query = 'SELECT Entidad, Clave_Ent FROM delitos WHERE Entidad IS NOT NULL GROUP BY Entidad, Clave_Ent'
-                ent_map = db.cursor().execute(pop_query).df()
-                pop_res = db.cursor().execute('SELECT CLAVE_ENT, MAX(POB_MIT_ENT) as pop FROM poblacion WHERE AÑO = ? GROUP BY CLAVE_ENT', [y]).df()
-            
-            merged = pd.merge(ent_map, pop_res, left_on='Clave_Ent', right_on='CLAVE_ENT', how='left')
-            merged['pop'] = merged['pop'].fillna(1)
-            
-            final = pd.merge(df_res, merged, on='Entidad', how='left')
-            final['pop'] = final['pop'].fillna(1)
-            final['rate_value'] = (final['total'] / final['pop']) * 100000
-            
-            final = final.sort_values('rate_value', ascending=False)
-            final['id'] = final['rate_value'].rank(ascending=False, method='min').astype(int)
-            final['value'] = final['rate_value'].round(2)
+                ent_map = {
+                    str(e): int(c)
+                    for e, c in db.cursor().execute(
+                        'SELECT Entidad, Clave_Ent FROM delitos WHERE Entidad IS NOT NULL GROUP BY Entidad, Clave_Ent'
+                    ).fetchall()
+                    if e is not None and c is not None
+                }
+                pop_by_cve = {
+                    int(c): float(p)
+                    for c, p in db.cursor().execute(
+                        'SELECT CLAVE_ENT, MAX(POB_MIT_ENT) as pop FROM poblacion WHERE AÑO = ? GROUP BY CLAVE_ENT', [y]
+                    ).fetchall()
+                    if c is not None and p is not None
+                }
+
+            items = []
+            for ent, total in rows:
+                ent_str = str(ent)
+                cve = ent_map.get(ent_str)
+                pop = pop_by_cve.get(cve, 1.0) if cve is not None else 1.0
+                if pop is None or pop <= 0:
+                    pop = 1.0
+                rate_val = (float(total or 0) / pop) * 100000.0
+                items.append((ent_str, rate_val))
+            items.sort(key=lambda x: x[1], reverse=True)
+            ranks = _asignar_rank_min([x[1] for x in items])
+            return [
+                {"id": r, "name": ent_str, "value": round(rate_val, 2)}
+                for r, (ent_str, rate_val) in zip(ranks, items)
+            ]
         except Exception:
-            final = df_res.copy()
-            final['id'] = range(1, len(final) + 1)
-            final['value'] = "N/D"
-            
-        final['name'] = final['Entidad'].astype(str)
-        return final[['id', 'name', 'value']].to_dict('records')
+            return [
+                {"id": idx, "name": str(ent), "value": "N/D"}
+                for idx, (ent, _) in enumerate(rows, start=1)
+            ]
     else:
-        df_res = df_res.sort_values('total', ascending=False)
-        df_res['id'] = df_res['total'].rank(ascending=False, method='min').astype(int)
-        df_res['value'] = df_res['total'].astype(int)
-        df_res['name'] = df_res['Entidad'].astype(str)
-        return df_res[['id', 'name', 'value']].to_dict('records')
+        items = [(str(ent), int(total or 0)) for ent, total in rows]
+        items.sort(key=lambda x: x[1], reverse=True)
+        ranks = _asignar_rank_min([x[1] for x in items])
+        return [
+            {"id": r, "name": ent_str, "value": val}
+            for r, (ent_str, val) in zip(ranks, items)
+        ]
 
 @app.get("/api/incidencia_por_municipio")
 async def obtener_incidencia_por_municipio(
@@ -683,58 +749,94 @@ async def obtener_incidencia_por_municipio(
         
     val_col = 'Víctimas' if 'victimas' in dataset.value else 'Incidencia'
     query = f'SELECT Municipio, Entidad, SUM("{val_col}") as total FROM {dataset.value} {w_sql} GROUP BY Municipio, Entidad'
-    df_res = db.cursor().execute(query, params).df()
-    df_res = _completar_lugares(dataset, df_res, 'municipios', anio, entidad, meses, altoImpacto)
-    
-    if df_res.empty: return []
-    
+    rows = db.cursor().execute(query, params).fetchall()
+    rows = _completar_lugares(dataset, rows, 'municipios', anio, entidad, meses, altoImpacto)
+
+    if not rows:
+        return []
+
     if metric_type == "rate":
         y = int(anio) if anio is not None else anio_por_defecto()
         try:
-            if CACHE_MUN_MAP is not None and CACHE_MUN_POB_DF is not None:
+            if CACHE_MUN_MAP is not None and CACHE_MUN_POB is not None:
                 mun_map = CACHE_MUN_MAP
-                pop_res = CACHE_MUN_POB_DF[CACHE_MUN_POB_DF['Año_Pob'] == y][['CLAVE', 'pop']]
-                if pop_res.empty:
-                    avail_years = sorted(CACHE_MUN_POB_DF['Año_Pob'].unique())
-                    if avail_years:
-                        closest_y = min(avail_years, key=lambda x: abs(x - y))
-                        pop_res = CACHE_MUN_POB_DF[CACHE_MUN_POB_DF['Año_Pob'] == closest_y][['CLAVE', 'pop']]
+                y_pob = _anio_pob_cercano(y, CACHE_MUN_POB.keys())
+                pop_by_cve = CACHE_MUN_POB.get(y_pob, {}) if y_pob is not None else {}
             else:
-                mun_map = db.cursor().execute('SELECT Entidad, Municipio, "Cve. Municipio" FROM delitos WHERE Municipio IS NOT NULL GROUP BY Entidad, Municipio, "Cve. Municipio"').df()
-                if 'Cve. Municipio' in mun_map.columns:
-                    mun_map['Cve. Municipio'] = mun_map['Cve. Municipio'].astype(int)
-                pop_res = db.cursor().execute('SELECT CLAVE, MAX(POB_MIT_MUN) as pop FROM poblacion WHERE AÑO = ? GROUP BY CLAVE', [y]).df()
-            
-            merged = pd.merge(mun_map, pop_res, left_on='Cve. Municipio', right_on='CLAVE', how='left')
-            final = pd.merge(df_res, merged, on=['Entidad', 'Municipio'], how='left')
-            final['pop'] = final['pop'].fillna(0)
-            
-            final['rate_value'] = final.apply(
-                lambda r: (r['total'] / r['pop']) * 100000 if r['pop'] > 0 else None, axis=1
-            )
-            final = final.sort_values('rate_value', ascending=False, na_position='last')
-            
-            ranks = final['rate_value'].rank(ascending=False, method='min')
-            valid_count = int((~ranks.isna()).sum())
-            null_mask = ranks.isna()
-            if null_mask.any():
-                ranks[null_mask] = range(valid_count + 1, valid_count + 1 + null_mask.sum())
-            final['id'] = ranks.astype(int)
-            final['value'] = final['rate_value'].map(lambda x: "N/D" if pd.isna(x) else round(x, 2))
+                mun_map = {
+                    (str(e), str(m)): int(c)
+                    for e, m, c in db.cursor().execute(
+                        'SELECT Entidad, Municipio, "Cve. Municipio" FROM delitos WHERE Municipio IS NOT NULL GROUP BY Entidad, Municipio, "Cve. Municipio"'
+                    ).fetchall()
+                    if e is not None and m is not None and c is not None
+                }
+                pop_by_cve = {
+                    int(c): float(p)
+                    for c, p in db.cursor().execute(
+                        'SELECT CLAVE, MAX(POB_MIT_MUN) as pop FROM poblacion WHERE AÑO = ? GROUP BY CLAVE', [y]
+                    ).fetchall()
+                    if c is not None and p is not None
+                }
+
+            con_rate = []
+            sin_rate = []
+            for mun, ent, total in rows:
+                mun_str = str(mun)
+                ent_str = str(ent)
+                cve = mun_map.get((ent_str, mun_str))
+                pop = pop_by_cve.get(cve, 0.0) if cve is not None else 0.0
+                if pop and pop > 0:
+                    con_rate.append((mun_str, ent_str, (float(total or 0) / pop) * 100000.0))
+                else:
+                    sin_rate.append((mun_str, ent_str))
+
+            con_rate.sort(key=lambda x: x[2], reverse=True)
+            ranks = _asignar_rank_min([x[2] for x in con_rate])
+            out = [
+                {
+                    "id": r,
+                    "municipio": mun_str,
+                    "entidad": ent_str,
+                    "name": f"{mun_str}, {ent_str}",
+                    "value": round(rate_val, 2),
+                }
+                for r, (mun_str, ent_str, rate_val) in zip(ranks, con_rate)
+            ]
+            base_id = len(con_rate) + 1
+            for offset, (mun_str, ent_str) in enumerate(sin_rate):
+                out.append({
+                    "id": base_id + offset,
+                    "municipio": mun_str,
+                    "entidad": ent_str,
+                    "name": f"{mun_str}, {ent_str}",
+                    "value": "N/D",
+                })
+            return out
         except Exception:
-            final = df_res.copy()
-            final['id'] = range(1, len(final) + 1)
-            final['value'] = "N/D"
+            return [
+                {
+                    "id": idx,
+                    "municipio": str(mun),
+                    "entidad": str(ent),
+                    "name": f"{mun}, {ent}",
+                    "value": "N/D",
+                }
+                for idx, (mun, ent, _) in enumerate(rows, start=1)
+            ]
     else:
-        df_res = df_res.sort_values('total', ascending=False)
-        df_res['id'] = df_res['total'].rank(ascending=False, method='min').astype(int)
-        df_res['value'] = df_res['total'].astype(int)
-        final = df_res
-        
-    final['municipio'] = final['Municipio'].astype(str)
-    final['entidad'] = final['Entidad'].astype(str)
-    final['name'] = final['municipio'] + ', ' + final['entidad']
-    return final[['id', 'municipio', 'entidad', 'name', 'value']].to_dict('records')
+        items = [(str(mun), str(ent), int(total or 0)) for mun, ent, total in rows]
+        items.sort(key=lambda x: x[2], reverse=True)
+        ranks = _asignar_rank_min([x[2] for x in items])
+        return [
+            {
+                "id": r,
+                "municipio": mun_str,
+                "entidad": ent_str,
+                "name": f"{mun_str}, {ent_str}",
+                "value": val,
+            }
+            for r, (mun_str, ent_str, val) in zip(ranks, items)
+        ]
 
 @app.get("/api/incidencia_por_anio")
 async def obtener_incidencia_por_anio(
@@ -756,27 +858,26 @@ async def obtener_incidencia_por_anio(
     val_col = 'Víctimas' if 'victimas' in dataset.value else 'Incidencia'
     
     query = f'SELECT "Año", SUM("{val_col}") as total FROM {dataset.value} {w_sql} GROUP BY "Año" ORDER BY "Año"'
-    df_res = db.cursor().execute(query, params).df()
-    df_res = _completar_anios(dataset, df_res, meses, altoImpacto)
-    
-    if df_res.empty: return []
+    rows = db.cursor().execute(query, params).fetchall()
+    rows = _completar_anios(dataset, rows, meses, altoImpacto)
+
+    if not rows:
+        return []
 
     # Último mes publicado por año en TODO el conjunto (no con los filtros): así un delito con
     # 0 casos en diciembre no marca el año como parcial; solo el año en curso queda "Ene–Ago"
     mes_final = CACHE_MES_FINAL.get(dataset.value, {})
-    df_res['mes_final'] = df_res['Año'].map(lambda y: int(mes_final.get(y, 12)))
-    
-    if metric_type == "rate":
-        df_res['population'] = df_res['Año'].map(lambda y: get_poblacion_valor(y, entidad, municipio))
-        df_res['rate_value'] = df_res.apply(
-            lambda r: (r['total'] / r['population']) * 100000 if r['population'] > 0 else None, axis=1
-        )
-        df_res['value'] = df_res['rate_value'].map(lambda x: "N/D" if pd.isna(x) else round(x, 2))
-    else:
-        df_res['value'] = df_res['total'].astype(int)
-        
-    df_res['year'] = df_res['Año'].astype(int).astype(str)
-    return df_res[['year', 'value', 'mes_final']].to_dict('records')
+    out = []
+    for anio_val, total in rows:
+        y = int(anio_val)
+        mf = int(mes_final.get(y, 12))
+        if metric_type == "rate":
+            pop = get_poblacion_valor(y, entidad, municipio)
+            val = round((float(total or 0) / pop) * 100000.0, 2) if pop > 0 else "N/D"
+        else:
+            val = int(total or 0)
+        out.append({"year": str(y), "value": val, "mes_final": mf})
+    return out
 
 @app.get("/api/incidencia_por_mes_historico")
 async def obtener_incidencia_por_mes_historico(
@@ -797,49 +898,51 @@ async def obtener_incidencia_por_mes_historico(
     val_col = 'Víctimas' if 'victimas' in dataset.value else 'Incidencia'
     
     query = f'SELECT "Año", Mes, SUM("{val_col}") as total FROM {dataset.value} {w_sql} GROUP BY "Año", Mes'
-    df_res = db.cursor().execute(query, params).df()
-    df_res, serie_completa = _completar_meses(dataset, df_res, meses, altoImpacto)
-    
-    if df_res.empty: return []
-    
-    mes_map = {
-        'Enero': 1, 'Febrero': 2, 'Marzo': 3, 'Abril': 4, 'Mayo': 5, 'Junio': 6,
-        'Julio': 7, 'Agosto': 8, 'Septiembre': 9, 'Octubre': 10, 'Noviembre': 11, 'Diciembre': 12
-    }
-    mes_map_rev = {v: k[:3] for k, v in mes_map.items()}
-    
-    df_res['Mes_Num'] = df_res['Mes'].map(mes_map)
-    df_res = df_res.dropna(subset=['Mes_Num']).sort_values(['Año', 'Mes_Num'])
-    
-    max_year = int(df_res[df_res['total'] > 0]['Año'].max()) if not df_res[df_res['total'] > 0].empty else 9999
-    max_month = int(df_res[(df_res['total'] > 0) & (df_res['Año'] == max_year)]['Mes_Num'].max()) if max_year != 9999 else 12
-    
+    rows = db.cursor().execute(query, params).fetchall()
+    rows, serie_completa = _completar_meses(dataset, rows, meses, altoImpacto)
+
+    if not rows:
+        return []
+
+    mes_map_rev = {v: k[:3] for k, v in MES_NUM.items()}
+    parsed = []
+    for anio_val, mes_val, total in rows:
+        m_num = MES_NUM.get(str(mes_val))
+        if m_num is None:
+            continue
+        parsed.append((int(anio_val), m_num, float(total or 0)))
+
+    if not parsed:
+        return []
+
+    parsed.sort(key=lambda x: (x[0], x[1]))
+
     if not serie_completa:
         # Sin catálogo de meses publicados: recorte anterior (hasta el último mes con total > 0)
-        mask = ~(
-            (df_res['Año'] > max_year) |
-            ((df_res['Año'] == max_year) & (df_res['Mes_Num'] > max_month))
-        )
-        df_res = df_res[mask]
-    
+        positivos = [(y, m) for y, m, t in parsed if t > 0]
+        if positivos:
+            max_year, max_month = max(positivos)
+            parsed = [(y, m, t) for y, m, t in parsed if (y, m) <= (max_year, max_month)]
+
+    pop_dict = {}
     if metric_type == "rate":
-        years = df_res['Año'].unique()
-        pop_dict = {y: get_poblacion_valor(y, entidad, municipio) for y in years}
-        df_res['population'] = df_res['Año'].map(pop_dict)
-        
-        df_res['rate_value'] = df_res.apply(
-            lambda r: (r['total'] / r['population']) * 100000 if r['population'] > 0 else None, axis=1
-        )
-        df_res['value'] = df_res['rate_value'].map(lambda x: "N/D" if pd.isna(x) else round(x, 2))
-    else:
-        df_res['value'] = df_res['total'].astype(int)
-        
-    df_res['year'] = df_res['Año'].astype(int).astype(str)
-    df_res['month'] = df_res['Mes_Num'].astype(int)
-    df_res['name'] = df_res.apply(
-        lambda r: f"{mes_map_rev.get(int(r['Mes_Num']), '')} {int(r['Año'])}", axis=1
-    )
-    return df_res[['name', 'year', 'month', 'value']].to_dict('records')
+        for y in {r[0] for r in parsed}:
+            pop_dict[y] = get_poblacion_valor(y, entidad, municipio)
+
+    out = []
+    for y, m_num, total in parsed:
+        if metric_type == "rate":
+            pop = pop_dict.get(y, 0)
+            val = round((total / pop) * 100000.0, 2) if pop > 0 else "N/D"
+        else:
+            val = int(total)
+        out.append({
+            "name": f"{mes_map_rev.get(m_num, '')} {y}",
+            "year": str(y),
+            "month": m_num,
+            "value": val,
+        })
+    return out
 
 @app.get("/api/incidencia_por_delito")
 async def obtener_incidencia_por_delito(
@@ -870,29 +973,36 @@ async def obtener_incidencia_por_delito(
     val_col = 'Víctimas' if 'victimas' in dataset.value else 'Incidencia'
     
     query = f'SELECT "{col}", SUM("{val_col}") as total FROM {dataset.value} {w_sql} GROUP BY "{col}"'
-    df_res = db.cursor().execute(query, params).df()
-    
-    if df_res.empty: return []
-    
+    rows = db.cursor().execute(query, params).fetchall()
+
+    if not rows:
+        return []
+
     if metric_type == "rate":
         pop = get_poblacion_valor(anio, entidad, municipio)
         if pop is not None and pop > 0:
-            df_res['rate_value'] = (df_res['total'] / pop) * 100000
-            df_res = df_res.sort_values('rate_value', ascending=False)
-            df_res['id'] = df_res['rate_value'].rank(ascending=False, method='min').astype(int)
-            df_res['value'] = df_res['rate_value'].round(2)
+            items = [(str(name), (float(total or 0) / pop) * 100000.0) for name, total in rows]
+            items.sort(key=lambda x: x[1], reverse=True)
+            ranks = _asignar_rank_min([x[1] for x in items])
+            return [
+                {"id": r, "name": name, "value": round(val, 2)}
+                for r, (name, val) in zip(ranks, items)
+            ]
         else:
-            df_res['rate_value'] = None
-            df_res = df_res.sort_values('total', ascending=False)
-            df_res['id'] = range(1, len(df_res) + 1)
-            df_res['value'] = "N/D"
+            items = [(str(name), float(total or 0)) for name, total in rows]
+            items.sort(key=lambda x: x[1], reverse=True)
+            return [
+                {"id": idx, "name": name, "value": "N/D"}
+                for idx, (name, _) in enumerate(items, start=1)
+            ]
     else:
-        df_res = df_res.sort_values('total', ascending=False)
-        df_res['id'] = df_res['total'].rank(ascending=False, method='min').astype(int)
-        df_res['value'] = df_res['total'].astype(int)
-        
-    df_res['name'] = df_res[col].astype(str)
-    return df_res[['id', 'name', 'value']].to_dict('records')
+        items = [(str(name), int(total or 0)) for name, total in rows]
+        items.sort(key=lambda x: x[1], reverse=True)
+        ranks = _asignar_rank_min([x[1] for x in items])
+        return [
+            {"id": r, "name": name, "value": val}
+            for r, (name, val) in zip(ranks, items)
+        ]
 
 @app.get("/api/ranking_historico")
 async def obtener_ranking_historico(
@@ -984,78 +1094,123 @@ async def obtener_ranking_historico(
     else:
         query = base_query
 
-    df_res = db.cursor().execute(query, params).df()
-    if df_res.empty:
+    raw_rows = db.cursor().execute(query, params).fetchall()
+    if not raw_rows:
         return []
 
-    if temporalidad == "mensual":
-        mes_map = {
-            'Enero': '01', 'Febrero': '02', 'Marzo': '03', 'Abril': '04', 'Mayo': '05', 'Junio': '06',
-            'Julio': '07', 'Agosto': '08', 'Septiembre': '09', 'Octubre': '10', 'Noviembre': '11', 'Diciembre': '12'
-        }
-        df_res['period'] = df_res['year'].astype(str) + '-' + df_res['month_name'].map(mes_map)
-        df_res = df_res.dropna(subset=['period'])
+    mes_map_pad = {m: f"{i:02d}" for m, i in MES_NUM.items()}
+    parsed = []
+    for r in raw_rows:
+        if temporalidad == "mensual":
+            year_str, month_name, name, ent, mun = r[1], r[2], r[3], r[4], r[5]
+            total = r[7]
+            pop = r[8] if metric_type == "rate" else 0
+            m_pad = mes_map_pad.get(str(month_name))
+            if m_pad is None:
+                continue
+            period = f"{year_str}-{m_pad}"
+        else:
+            period, name, ent, mun = str(r[1]), r[2], r[3], r[4]
+            total = r[6]
+            pop = r[7] if metric_type == "rate" else 0
 
-    if nivel == "municipio":
-        # "No especificado" y "Otros Municipios" no son municipios
-        df_res = df_res[~_no_municipio(df_res['Municipio'])]
+        if nivel == "municipio":
+            if _es_no_municipio(mun):
+                continue
+            if metric_type == "rate" and (pop is None or pop <= 0):
+                continue
+
+        val = float(total or 0)
         if metric_type == "rate":
-            # Sin población CONAPO no hay tasa: el municipio queda fuera del ranking (no entra con 0)
-            df_res = df_res[df_res['population'] > 0]
+            val = (val / float(pop) * 100000.0) if (pop is not None and pop > 0) else 0.0
 
-    if metric_type == "rate":
-        # Vectorizado: fila por fila tardaba ~5 s en el ranking mensual de municipios
-        con_pob = df_res['population'] > 0
-        df_res['total'] = (df_res['total'] / df_res['population'].where(con_pob) * 100000).fillna(0.0)
+        parsed.append({
+            "period": period,
+            "name": str(name),
+            "entidad": str(ent) if ent is not None else "",
+            "municipio": str(mun) if mun is not None else "",
+            "total": val,
+        })
 
-    df_nonzero = df_res[df_res['total'] > 0]
-    if df_nonzero.empty:
+    nonzero_periods = [r["period"] for r in parsed if r["total"] > 0]
+    if not nonzero_periods:
         return []
+    max_nonzero_period = max(nonzero_periods)
 
     if nivel == "municipio":
         # Solo periodos ya publicados; en ellos, los municipios sin fila valen 0
         validos = {pp for lista in _periodos_publicados(dataset, temporalidad, meses).values() for pp in lista}
         if validos:
-            df_res = df_res[df_res['period'].isin(validos)]
-            df_res = _completar_ranking_municipios(dataset, df_res, temporalidad, meses, metric_type)
+            parsed = [r for r in parsed if r["period"] in validos]
+            parsed = _completar_ranking_municipios(dataset, parsed, temporalidad, meses, metric_type)
+            max_por_periodo = defaultdict(float)
+            for r in parsed:
+                if r["total"] > max_por_periodo[r["period"]]:
+                    max_por_periodo[r["period"]] = r["total"]
             # Periodo publicado sin un solo caso en el país: no hay ranking (todos empatarían en el lugar 1)
-            df_res = df_res[df_res.groupby('period')['total'].transform('max') > 0]
+            parsed = [r for r in parsed if max_por_periodo[r["period"]] > 0]
         else:
-            df_res = df_res[df_res['period'] <= df_nonzero['period'].max()]
+            parsed = [r for r in parsed if r["period"] <= max_nonzero_period]
     else:
         # Recortar la cola de periodos sin datos (ej. meses futuros del año en curso con total 0,
         # que empatarían a todos en #1): conservar hasta el último periodo con total > 0.
-        df_res = df_res[df_res['period'] <= df_nonzero['period'].max()]
+        parsed = [r for r in parsed if r["period"] <= max_nonzero_period]
 
-    df_res = df_res.sort_values(['period', 'total'], ascending=[True, False])
-    df_res['rank'] = df_res.groupby('period')['total'].rank(method='min', ascending=False).astype(int)
-    # Total clasificado en el periodo y cuántos comparten cada lugar (para "lugar 9 de 2,476" y la nota de empate)
-    df_res['n'] = df_res.groupby('period')['rank'].transform('size').astype(int)
-    df_res['empatados'] = df_res.groupby(['period', 'rank'])['rank'].transform('size').astype(int)
-    
+    if not parsed:
+        return []
+
+    por_periodo = defaultdict(list)
+    for r in parsed:
+        por_periodo[r["period"]].append(r)
+
+    ranked = []
+    for pp in sorted(por_periodo):
+        grupo = por_periodo[pp]
+        grupo.sort(key=lambda r: r["total"], reverse=True)
+        ranks = _asignar_rank_min([r["total"] for r in grupo])
+        n_grupo = len(grupo)
+        freq_rank = Counter(ranks)
+        for r, rk in zip(grupo, ranks):
+            r["rank"] = int(rk)
+            r["n"] = int(n_grupo)
+            r["empatados"] = int(freq_rank[rk])
+            ranked.append(r)
+
     if nivel == "municipio":
-        is_sonora = df_res['name'].str.endswith(', Sonora')
-        # Los primeros lugares solo con casos: con pocos municipios con cifra, el resto empata en cero
-        is_top3 = (df_res['rank'] <= 3) & (df_res['total'] > 0)
-        df_res_sonora = df_res[is_sonora]
-        
+        sel_muns = None
         if municipios_sonora:
-            sel_muns = [f"{m.strip()}, Sonora" for m in municipios_sonora.split('|') if m.strip()]
-            if sel_muns:
-                df_res_sonora = df_res_sonora[df_res_sonora['name'].isin(sel_muns)]
-                
-        df_res_top3 = df_res[is_top3]
-        df_res = pd.concat([df_res_sonora, df_res_top3]).drop_duplicates()
+            muns = {f"{m.strip()}, Sonora" for m in municipios_sonora.split('|') if m.strip()}
+            if muns:
+                sel_muns = muns
+
+        filtrados = []
+        for r in ranked:
+            es_sonora = r["name"].endswith(', Sonora') and (sel_muns is None or r["name"] in sel_muns)
+            es_top3 = (r["rank"] <= 3) and (r["total"] > 0)
+            if es_sonora or es_top3:
+                filtrados.append(r)
+        ranked = filtrados
 
     if top_n > 0:
-        overall = df_res.groupby('name')['total'].sum().nlargest(top_n).index
-        df_res = df_res[df_res['name'].isin(overall)]
+        totales_por_nombre = defaultdict(float)
+        for r in ranked:
+            totales_por_nombre[r["name"]] += r["total"]
+        top_names = {
+            name for name, _ in sorted(totales_por_nombre.items(), key=lambda x: x[1], reverse=True)[:top_n]
+        }
+        ranked = [r for r in ranked if r["name"] in top_names]
 
-    # Return flat array as expected by the new frontend RankingSection
-    df_res['total'] = df_res['total'].astype(float)
-    df_res['rank'] = df_res['rank'].astype(int)
-
-    return df_res[['period', 'name', 'rank', 'total', 'n', 'empatados']].to_dict('records')
+    return [
+        {
+            "period": r["period"],
+            "name": r["name"],
+            "rank": int(r["rank"]),
+            "total": float(r["total"]),
+            "n": int(r["n"]),
+            "empatados": int(r["empatados"]),
+        }
+        for r in ranked
+    ]
 
 @app.get("/incidencia")
 async def obtener_incidencia():
