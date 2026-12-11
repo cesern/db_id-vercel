@@ -3,7 +3,6 @@ backend/tests/
 backend/convertir_datos.py
 backend/convertir_datos.bat
 backend/.env
-backend/storage/parquet/*.parquet
 frontend/node_modules/
 frontend/.env
 docs/

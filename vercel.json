@@ -4,7 +4,8 @@
   "outputDirectory": "frontend/dist",
   "functions": {
     "api/index.py": {
-      "includeFiles": "backend/**"
+      "includeFiles": "backend/**",
+      "excludeFiles": "backend/storage/parquet/*.parquet"
     }
   },
   "rewrites": [
