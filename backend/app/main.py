@@ -51,8 +51,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 REPO_PARQUET_DIR = BASE_DIR / "storage" / "parquet"
 PARQUET_DIR = Path(settings.published_dir)
 
-from app.routes import admin
-
 # Initialize DuckDB in-memory and create views to parquet files
 db = duckdb.connect(':memory:')
 
@@ -198,6 +196,7 @@ if ADMIN_ACTIVE:
 reload_duckdb_views()
 
 if ADMIN_ACTIVE:
+    from app.routes import admin
     admin.init(STORE)
     app.include_router(admin.router)
 
